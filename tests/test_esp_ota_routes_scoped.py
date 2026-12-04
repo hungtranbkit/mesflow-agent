@@ -31,6 +31,7 @@ class FakeMesflow:
         self.tokens = {"tok-k1": ("K1", A), "tok-b": ("K1", B)}
         self.items = [device("K1", profile_id=P["profile_id"])]
         self.up = True
+        self.readiness_state = "VERIFIED"
 
     def __call__(self, path, headers, timeout=5):
         if not self.up:
@@ -44,7 +45,7 @@ class FakeMesflow:
             owner = self.tokens.get(headers.get("X-Kiosk-Token", ""))
             if not owner or owner[0] != kid:
                 raise urllib.error.HTTPError(path, 403, "FORBIDDEN", {}, None)
-            return {"ok": True, "kiosk_id": kid, "instance_id": owner[1], "instance_state": "VERIFIED", "ota_ready": True, "reason": "READY"}
+            return {"ok": True, "kiosk_id": kid, "instance_id": owner[1], "instance_state": self.readiness_state, "ota_ready": True, "reason": "READY"}
         raise AssertionError(path)
 
 
@@ -112,7 +113,8 @@ def test_device_check_download_event_end_to_end_same_origin(env):
     assert dl.status_code == 200 and len(dl.data) == offer["size"]
     for e in ("OTA_DOWNLOAD_START", "OTA_DOWNLOAD_COMPLETE", "OTA_REBOOTING", "OTA_BOOT_NEW_VERSION", "OTA_HEALTHCHECK_OK"):
         ev = client.post("/api/esp-ota/event", headers=h, json={"kiosk_id": "K1", "status": e, "firmware_id": offer["artifact_id"],
-                                                               "to_version": "5.6.3", "target_id": offer["target_id"], "claim_id": offer["claim_id"]})
+                                                               "to_version": "5.6.3", "target_id": offer["target_id"], "claim_id": offer["claim_id"],
+                                                               "build_id": offer["build"]})
         assert ev.status_code == 201
     t = client.get("/api/esp-ota/targets").get_json()["items"][0]
     assert t["status"] == "SUCCESS"
@@ -221,3 +223,13 @@ def test_scope_recovers_immediately_when_mesflow_returns_to_bound_instance(env):
     fake.instance = {"instance_id": A, "state": "VERIFIED"}
     r = client.post("/api/esp-ota/preview", json={"release_id": rel["release_id"]})
     assert r.status_code == 200 and ota.bound_instance() == A
+
+
+@pytest.mark.parametrize("state", ["UNVERIFIED", None])
+def test_first_device_poll_never_binds_an_unverified_or_unstated_instance(env, state):
+    agent, ota, fake, client = env
+    fake.readiness_state = state
+    r = client.get(f"/api/esp-ota/check?kiosk_id=K1&current_version=5.6.2&hardware_model=ES3C28P&api=2",
+                   headers={"X-Kiosk-Token": "tok-k1"}).get_json()
+    assert r["update_available"] is False and r["reason"] == "INSTANCE_UNVERIFIED"
+    assert not ota.bound_instance()

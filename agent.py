@@ -5625,10 +5625,15 @@ def _ota_device_scope(kiosk_id):
     readiness=_mesflow_readiness(kiosk_id, token)
     if readiness.get("auth_failed"): return None,readiness,(jsonify(update_available=False,ok=False,error="AUTH_REQUIRED",reason="AUTH_REQUIRED"),401)
     if not readiness.get("available"): return None,readiness,(jsonify(update_available=False,ok=False,reason="WAITING_MESFLOW_STATE"),200)
+    # Check the state BEFORE binding: a first device poll must never bind the
+    # Agent to an unverified instance (same order as _ota_scope).
+    if str(readiness.get("instance_state") or "")!="VERIFIED":
+        app.logger.warning("OTA_SCOPE_REJECT kiosk_id=%s reason=INSTANCE_UNVERIFIED", kiosk_id)
+        return None,readiness,(jsonify(update_available=False,ok=False,reason="INSTANCE_UNVERIFIED"),200)
     res=ota.ensure_instance(readiness.get("instance_id"))
-    if not res["ok"] or str(readiness.get("instance_state") or "VERIFIED")!="VERIFIED":
-        app.logger.warning("OTA_SCOPE_REJECT kiosk_id=%s reason=%s", kiosk_id, res.get("reason") or "INSTANCE_UNVERIFIED")
-        return None,readiness,(jsonify(update_available=False,ok=False,reason=res.get("reason") or "INSTANCE_UNVERIFIED"),200)
+    if not res["ok"]:
+        app.logger.warning("OTA_SCOPE_REJECT kiosk_id=%s reason=%s", kiosk_id, res.get("reason"))
+        return None,readiness,(jsonify(update_available=False,ok=False,reason=res.get("reason")),200)
     return res["bound_instance_id"],readiness,None
 
 _last_inventory_error={"code":"MESFLOW_UNAVAILABLE"}

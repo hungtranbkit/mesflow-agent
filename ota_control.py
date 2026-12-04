@@ -772,7 +772,7 @@ def retry_targets(instance_id, batch_id=None, target_ids=None):
     """Re-queue FAILED/BLOCKED targets of this instance against their batch's release."""
     init_ota_db(); now = _now(); n = 0
     with _tx() as c:
-        where, args = ["t.instance_id=?", "t.status IN ('FAILED','BLOCKED')"], [instance_id]
+        where, args = ["t.instance_id=?", "t.status IN ('FAILED','BLOCKED')", "b.cancelled_at IS NULL"], [instance_id]
         if batch_id: where.append("t.batch_id=?"); args.append(batch_id)
         if target_ids is not None:
             ids = [int(x) for x in target_ids if str(x).isdigit()]
@@ -795,7 +795,7 @@ def retry_targets(instance_id, batch_id=None, target_ids=None):
 
 # ---------------------------------------------------------------- device side
 def _open_target(c, instance_id, kid):
-    return c.execute(f"""SELECT t.*,b.force,b.allow_downgrade,a.hardware_model art_model,a.size art_size,a.app_elf_sha256,a.storage_path,a.version art_version
+    return c.execute(f"""SELECT t.*,b.force,b.allow_downgrade,b.cancelled_at batch_cancelled_at,a.hardware_model art_model,a.size art_size,a.app_elf_sha256,a.storage_path,a.version art_version
         FROM ota2_targets t JOIN ota2_batches b ON b.batch_id=t.batch_id AND b.instance_id=t.instance_id
         LEFT JOIN ota2_artifacts a ON a.artifact_id=t.artifact_id
         WHERE t.instance_id=? AND t.kiosk_id=? AND t.status IN {_OPEN_SQL} ORDER BY t.id DESC LIMIT 1""", (instance_id, kid)).fetchone()
@@ -809,6 +809,11 @@ def _set(c, t, now, **fields):
 
 def _fail(c, t, now, error, retryable=True):
     attempt = int(t["attempt"]) + (1 if t["status"] in WAITING else 0)
+    if t["batch_cancelled_at"]:
+        # The operator cancelled this batch while the target was in flight: let it
+        # finish or fail, but never re-queue it for another automatic attempt.
+        _set(c, t, now, status="CANCELLED", attempt=attempt, error=error, wait_reason="JOB_CANCELLED", claim_id="", lease_until=0)
+        return "CANCELLED"
     if retryable and error not in NON_RETRYABLE and attempt < MAX_ATTEMPTS:
         delay = min(BACKOFF_MAX_S, BACKOFF_BASE_S * (2 ** max(0, attempt - 1)))
         _set(c, t, now, status="QUEUED", attempt=attempt, error=error, wait_reason="RETRY_BACKOFF", claim_id="", lease_until=0, next_retry_at=now + delay, progress=0)
@@ -841,11 +846,15 @@ def device_check(instance_id, kid, report, readiness=None):
         if not t: return {"update_available": False}
         st = t["status"]
         if st in ("REBOOTING", "VERIFYING"):
-            if rep_artifact and rep_artifact == t["artifact_id"]:
-                if st == "REBOOTING": _set(c, t, now, status="VERIFYING", lease_until=now + REBOOT_LEASE_S)
+            if st == "REBOOTING" and rep_artifact and rep_artifact == t["artifact_id"]:
+                _set(c, t, now, status="VERIFYING", lease_until=now + REBOOT_LEASE_S)
                 return {"update_available": False, "reason": "VERIFYING"}
             if t["lease_until"] < now:
-                return {"update_available": False, "reason": _fail(c, t, now, "BOOT_NOT_CONFIRMED")}
+                # Running the new image without a boot ACK within the lease is not
+                # SUCCESS; do not auto re-flash a possibly unhealthy image either.
+                booted = st == "VERIFYING" and rep_artifact == t["artifact_id"]
+                return {"update_available": False,
+                        "reason": _fail(c, t, now, "HEALTHCHECK_NOT_CONFIRMED" if booted else "BOOT_NOT_CONFIRMED", retryable=not booted)}
             return {"update_available": False, "reason": st}
         if st == "FLASHING":
             if t["lease_until"] < now: return {"update_available": False, "reason": _fail(c, t, now, "FLASH_NOT_CONFIRMED")}
@@ -921,7 +930,12 @@ def record_device_event(instance_id, kid, body):
             if body.get("claim_id") and t["claim_id"] and str(body["claim_id"]) != t["claim_id"]: stale = True
             if fw and fw != t["artifact_id"]: stale = True
             if event in BOOT_EVENTS:
+                # A boot ACK must name this exact target (target_id, or the live claim)
+                # and the running image's compiled build; the firmware persists both
+                # across the reboot (mesflow-esp32-kiosk rememberOtaBoot/otaEvent).
                 if fw != t["artifact_id"]: stale = True
+                if str(body.get("target_id") or "") != str(t["id"]) and not (t["claim_id"] and body.get("claim_id") == t["claim_id"]): stale = True
+                if t["target_build"] and str(body.get("build_id") or "") != t["target_build"]: stale = True
                 if body.get("to_version") and str(body["to_version"]) != t["target_version"]: stale = True
                 if body.get("build_id") and str(body["build_id"]) != t["target_build"]: stale = True
                 if body.get("hardware_profile") and str(body["hardware_profile"]) != t["profile_id"]: stale = True

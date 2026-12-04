@@ -377,8 +377,11 @@ def test_legacy_firmware_flow_without_profile_reporting(ota):
     assert ota.target_for_download(A, "LEG", offer["firmware_id"], None)
     for e in ("OTA_DOWNLOAD_START", "OTA_DOWNLOAD_COMPLETE", "OTA_VERIFY_OK", "OTA_REBOOTING"):
         ota.record_device_event(A, "LEG", {"status": e, "firmware_id": offer["firmware_id"], "to_version": "5.6.3"})
-    ota.record_device_event(A, "LEG", {"status": "OTA_BOOT_NEW_VERSION", "firmware_id": offer["firmware_id"], "to_version": "5.6.3"})
-    ota.record_device_event(A, "LEG", {"status": "OTA_HEALTHCHECK_OK", "firmware_id": offer["firmware_id"], "to_version": "5.6.3"})
+    # The boot ACK is sent by the NEW (>=5.6.3, identity-marked) image, which always
+    # reports the pinned target and its own compiled build.
+    ack = {"firmware_id": offer["firmware_id"], "to_version": "5.6.3", "target_id": offer["target_id"], "build_id": offer["build"]}
+    ota.record_device_event(A, "LEG", {"status": "OTA_BOOT_NEW_VERSION", **ack})
+    ota.record_device_event(A, "LEG", {"status": "OTA_HEALTHCHECK_OK", **ack})
     assert _target(ota, "LEG")["status"] == "SUCCESS"
 
 
@@ -513,3 +516,64 @@ def test_repeated_force_while_waiting_returns_same_batch(ota):
     _install(ota, "K1", offer)
     third = ota.create_batch(A, rel["release_id"], force=True)
     assert third["batch_id"] != first["batch_id"] and not third.get("reused")
+
+
+# ---------------------------------------------------------------- review 2026-12-04 regressions
+def _to_flashing(ota, kid, offer):
+    assert ota.target_for_download(A, kid, offer["artifact_id"], offer["claim_id"])
+    for e in ("OTA_DOWNLOAD_START", "OTA_DOWNLOAD_COMPLETE", "OTA_VERIFY_OK"):
+        _ev(ota, kid, e, offer)
+
+
+def test_verifying_times_out_even_while_device_reports_the_new_artifact(ota, monkeypatch):
+    rel = _release(ota)
+    _bound(ota, A, [device("K", profile_id=M910["profile_id"])])
+    ota.create_batch(A, rel["release_id"], force=True)
+    offer = _check(ota, "K", profile_id=M910["profile_id"])
+    _to_flashing(ota, "K", offer)
+    _ev(ota, "K", "OTA_REBOOTING", offer)
+    _check(ota, "K", profile_id=M910["profile_id"], artifact=offer["artifact_id"], version="5.6.3")
+    assert _target(ota, "K")["status"] == "VERIFYING"
+    later = ota._now() + ota.REBOOT_LEASE_S + 1
+    monkeypatch.setattr(ota, "_now", lambda: later)
+    r = _check(ota, "K", profile_id=M910["profile_id"], artifact=offer["artifact_id"], version="5.6.3")
+    t = _target(ota, "K")
+    # Running the image without a boot ACK is neither SUCCESS nor auto re-flashed.
+    assert r["reason"] == "FAILED" and t["status"] == "FAILED" and t["error"] == "HEALTHCHECK_NOT_CONFIRMED"
+    assert ota.retry_targets(A)["retried"] == 1  # the operator can still act on it
+
+
+@pytest.mark.parametrize("ack", [
+    {},                                   # artifact id only: the device already knew it from the offer
+    {"target_id": "TARGET"},              # right target, no running-build identity
+    {"build_id": "BUILD"},                # right build, no target/claim
+    {"target_id": "TARGET", "build_id": "other-build"},
+])
+def test_boot_ack_requires_target_and_running_build_identity(ota, ack):
+    rel = _release(ota)
+    _bound(ota, A, [device("K", profile_id=M910["profile_id"])])
+    ota.create_batch(A, rel["release_id"], force=True)
+    offer = _check(ota, "K", profile_id=M910["profile_id"])
+    _to_flashing(ota, "K", offer)
+    body = {"status": "OTA_BOOT_OK", "artifact_id": offer["artifact_id"]}
+    body.update({k: (offer["target_id"] if v == "TARGET" else offer["build"] if v == "BUILD" else v) for k, v in ack.items()})
+    res = ota.record_device_event(A, "K", body)
+    assert not res["applied"] and _target(ota, "K")["status"] == "FLASHING"
+    # The real firmware ACK (target + claim + compiled build) is accepted.
+    res = ota.record_device_event(A, "K", {"status": "OTA_HEALTHCHECK_OK", "artifact_id": offer["artifact_id"],
+                                           "target_id": offer["target_id"], "claim_id": offer["claim_id"], "build_id": offer["build"]})
+    assert res["applied"] and _target(ota, "K")["status"] == "SUCCESS"
+
+
+def test_cancelled_batch_never_requeues_an_in_flight_failure(ota):
+    rel = _release(ota)
+    _bound(ota, A, [device("K", profile_id=M910["profile_id"])])
+    batch = ota.create_batch(A, rel["release_id"], force=True)
+    offer = _check(ota, "K", profile_id=M910["profile_id"])
+    _to_flashing(ota, "K", offer)
+    ota.cancel_batch(A, batch["batch_id"])
+    assert _target(ota, "K")["status"] == "FLASHING"  # in flight: allowed to finish safely
+    _ev(ota, "K", "OTA_FAILED", offer, error_code="OTA_WRITE_FAILED")
+    assert _target(ota, "K")["status"] == "CANCELLED"
+    assert not _check(ota, "K", profile_id=M910["profile_id"])["update_available"]
+    assert ota.retry_targets(A, batch_id=batch["batch_id"])["retried"] == 0
